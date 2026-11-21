@@ -553,6 +553,90 @@ def show_predictions(candles, sym: str, measured: pd.DataFrame, model_name: str,
 
     return fig
 
+def _time_axis_autoscale_script():
+    """JS injected after Plotly renders Figure 5 (BTC/ETH).
+
+    Mouse wheel zooms the time axis; dragging pans horizontally. Whenever the
+    visible time window changes, both Y axes adapt to *visible* candle wicks
+    and RV traces. No external JS dependency is needed.
+    """
+    return r"""
+(function () {
+    const plot = document.getElementById('{plot_id}');
+    if (!plot || typeof Plotly === 'undefined') return;
+
+    // Cache timestamps once. This avoids reparsing tens of thousands of dates
+    // on every mouse-wheel tick or pan event.
+    const series = (plot._fullData || plot.data || []).map(function (trace) {
+        const xs = trace.x || [];
+        const isCandle = trace.type === 'candlestick';
+        const lower = isCandle ? trace.low : trace.y;
+        const upper = isCandle ? trace.high : trace.y;
+        const points = [];
+        if (lower && upper) {
+            for (let i = 0; i < xs.length; i++) {
+                const t = new Date(xs[i]).getTime();
+                const lo = Number(lower[i]);
+                const hi = Number(upper[i]);
+                if (Number.isFinite(t) && Number.isFinite(lo) && Number.isFinite(hi)) {
+                    points.push([t, Math.min(lo, hi), Math.max(lo, hi)]);
+                }
+            }
+        }
+        return {axis: trace.yaxis || 'y', points: points, trace: trace};
+    });
+
+    let adjusting = false;
+    function scaleVisibleY() {
+        if (adjusting) return;
+        const axis = plot._fullLayout && plot._fullLayout.xaxis;
+        const range = axis && axis.range;
+        if (!range || range.length !== 2) return;
+        const left = new Date(range[0]).getTime();
+        const right = new Date(range[1]).getTime();
+        if (!Number.isFinite(left) || !Number.isFinite(right)) return;
+        const start = Math.min(left, right);
+        const end = Math.max(left, right);
+        const limits = {y: [Infinity, -Infinity], y2: [Infinity, -Infinity]};
+
+        for (const group of series) {
+            if (group.trace.visible === false || group.trace.visible === 'legendonly') continue;
+            const bound = limits[group.axis];
+            if (!bound) continue;
+            for (const point of group.points) {
+                if (point[0] < start || point[0] > end) continue;
+                if (point[1] < bound[0]) bound[0] = point[1];
+                if (point[2] > bound[1]) bound[1] = point[2];
+            }
+        }
+
+        const updates = {};
+        for (const key of ['y', 'y2']) {
+            const [low, high] = limits[key];
+            if (!Number.isFinite(low) || !Number.isFinite(high)) continue;
+            const padding = Math.max((high - low) * 0.08, Math.abs(high) * 0.005, 1e-7);
+            const axisName = key === 'y' ? 'yaxis' : 'yaxis2';
+            updates[axisName + '.range'] = [Math.max(0, low - padding), high + padding];
+        }
+        if (!Object.keys(updates).length) return;
+        adjusting = true;
+        Promise.resolve(Plotly.relayout(plot, updates)).finally(function () {
+            adjusting = false;
+        });
+    }
+
+    plot.on('plotly_relayout', function (changes) {
+        if (adjusting || !changes) return;
+        const keys = Object.keys(changes);
+        if (keys.some(function (key) { return key.indexOf('xaxis.range') === 0 || key === 'xaxis.autorange'; })) {
+            scaleVisibleY();
+        }
+    });
+    plot.on('plotly_restyle', scaleVisibleY);
+})();
+"""
+
+
 def fig5(test_results):
     colors = {
         'actual': '#000000',
@@ -738,6 +822,7 @@ def fig5(test_results):
             template='plotly_white',
             height=850,
             hovermode='x unified',
+            dragmode='pan',  # drag to move along the time axis
             xaxis_rangeslider_visible=False,
             legend=dict(
                 orientation='h',
@@ -749,18 +834,29 @@ def fig5(test_results):
             margin=dict(l=75, r=90, t=110, b=50)
         )
 
+        # Keep wheel/pan focused on time. The two Y axes are scaled automatically
+        # to the candles and RV predictions visible in the selected time window.
         html.update_yaxes(
             title_text='Price (USDT)',
+            fixedrange=True,
             secondary_y=False
         )
         html.update_yaxes(
             title_text='Annualized RV (%)',
+            fixedrange=True,
             secondary_y=True
         )
 
         html.write_html(
             FIG / f'fig5_{sym}_test.html',
-            include_plotlyjs=True
+            include_plotlyjs=True,
+            config={
+                'scrollZoom': True,
+                'doubleClick': 'reset',
+                'displaylogo': False,
+                'responsive': True,
+            },
+            post_script=_time_axis_autoscale_script()
         )
 
         print(f'  wrote fig5_{sym}_test.html')
