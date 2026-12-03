@@ -1,4 +1,4 @@
-# Volatility Forecasting — Experiment 01
+# Volatility Forecasting v1.0
 
 An independent ML learning project forecasting **BTC and ETH realized volatility 24 hours ahead**, with hourly forecast updates.
 
@@ -6,13 +6,13 @@ An independent ML learning project forecasting **BTC and ETH realized volatility
 
 ### Option A — Explore the results without installing anything
 
-- **[Read Experiment 01](https://olegkozik.github.io/volatility_lab/articles/experiment-01.html)** — methodology, comparison table, charts. You can also download pdf and excel reports.
+- **[Read Version 1.0]([https://olegkozik.github.io/volatility_lab/articles/experiment-01.html](https://volforecast.com/experiments/01-volatility-forecasting/))** — methodology, comparison table, charts. You can also download pdf and excel reports.
 
 ### Option B — Reproduce the experiments locally
 
 ```bash
-git clone https://github.com/olegkozik/volatility_forecasting.git
-cd volatility_forecasting
+git clone --branch v1.0 https://github.com/olegkozik/volatility_forecasting.git volatility_forecasting_v1.0
+cd volatility_forecasting_v1.0
 make all
 ```
 `make all` creates `.venv`, installs dependencies from `requirements.txt`, and runs the stages in this order:
