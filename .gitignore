@@ -14,10 +14,13 @@ venv/
 *.pem
 *.key
 
-# Locally generated reports and live results: NOT included in git clone.
-# Publish selected finished reports as GitHub Release assets instead.
+# Locally generated reports, forecast histories and live results.
+# Publish selected finished outputs as GitHub Release assets if desired.
 reports/
+/runs/
+/experiments/
 live_results/
+data/predictions/*.csv
 logs/
 *.log
 .~lock.*#
@@ -27,6 +30,6 @@ logs/
 .vscode/
 .DS_Store
 
-# Input market_data/ deliberately NOT ignored: historical input data may be
+# Input data/market_data/ deliberately NOT ignored: historical inputs may be
 # included for reproducibility if distribution rights and GitHub limits allow.
 # Saved models/ deliberately NOT ignored: live forecasts can reuse trained models.

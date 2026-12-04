@@ -1,18 +1,18 @@
-"""Stage-independent Excel reporting for regular and ensemble validation.
-
-No training, model selection or next-stage execution happens here.
-"""
+"""Excel reporting for validation and held-out tests."""
 from pathlib import Path
-import numpy as np
+import json
+import os
+import shutil
+import tempfile
 import pandas as pd
-from openpyxl import load_workbook
 from utils.excel_utils import (
     prepare_predictions_table, prepare_monthly_predictions_table,
     format_monthly_predictions_sheet, format_report_sheet,
 )
 
-_META_COLUMNS = {'Validation Start', 'Validation End'}
-_RESERVED_SHEETS = {'Validation', 'Test', 'Predictions'}
+from utils.forecast_metrics import METRICS, SHEETS, REPORT_SHEETS, stage_tables, write_quality
+
+_RESERVED_SHEETS = {'Validation', 'Test', 'Predictions', 'Validation by day', 'Test by day', *SHEETS, *REPORT_SHEETS}
 
 
 def _report_path(symbol, directory, suffix):
@@ -21,115 +21,124 @@ def _report_path(symbol, directory, suffix):
     return directory / f'{symbol}_{suffix}.xlsx'
 
 
-def _round_for_display(df):
-    """Keep source results untouched; round only the displayed Excel copy."""
-    return df.map(lambda x: (round(x, 4) if abs(x) < 1 else round(x, 2))
-                  if isinstance(x, (float, np.floating)) and np.isfinite(x) else x)
+def _format_metric_precision(ws):
+    """Show four decimals for error scores, without rounding stored values."""
+    if ws.max_row < 2:
+        return
+    from numbers import Real
+    for column in ws.iter_cols():
+        if column[0].value in ('N', 'Raw N', 'Months', 'Wins', 'Observations', 'Weekday N', 'Weekend N',
+                               'Nonfinite pairs', 'Nonpositive pairs (finite)', 'Raw clipped N', 'Corrected clipped N'):
+            continue
+        for cell in column[1:]:
+            if isinstance(cell.value, Real):
+                cell.number_format = '0.0000'
 
 
 def _sort_and_format(writer, first_sheet):
     sheets = writer.book._sheets
+    if METRICS in writer.sheets:
+        first_sheet = METRICS
     if first_sheet in writer.sheets:
         sheets.insert(0, sheets.pop(sheets.index(writer.sheets[first_sheet])))
     for ws in writer.sheets.values():
         if ws.title != 'Predictions':
-            format_report_sheet(ws)
+            format_report_sheet(ws, highlight=ws.title not in _RESERVED_SHEETS)
+            _format_metric_precision(ws)
 
 
-def export_validation_report(symbol, validation_results, directory, suffix='results', selection='rmse'):
-    """Export {algorithm/ensemble_name: summary DataFrame} and Validation overview.
+def _atomic_edit_workbook(path, update, first_sheet='Validation'):
+    """Edit an XLSX via an adjacent temporary file; retain completed sheets on error."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.stem}_', suffix='.xlsx')
+    os.close(fd)
+    temp = Path(name)
+    try:
+        if path.exists():
+            shutil.copy2(path, temp)
+            mode = 'a'
+        else:
+            mode = 'w'
+        with pd.ExcelWriter(
+            temp, engine='openpyxl', mode=mode,
+            **({'if_sheet_exists': 'replace'} if mode == 'a' else {}),
+        ) as writer:
+            update(writer)
+            _sort_and_format(writer, first_sheet)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
-    Use selection='both' for ensembles: one row per metric minimum,
-    deduplicated when both metrics select the same weight vector.
-    Can be called for regular validation (reports/{symbol}_results.xlsx) or
-    ensemble validation (reports/ensembles/{symbol}_ensembles.xlsx).
-    Existing unrelated sheets such as Test/Predictions are preserved.
-    Returns the output path, NOT a chosen model for another stage.
-    """
-    if selection not in ('rmse', 'both'):
-        raise ValueError("selection must be 'rmse' or 'both'")
-    if not validation_results:
-        raise ValueError('validation_results must not be empty')
+
+def export_validation_algorithm(symbol, algorithm, summary, directory, suffix='results'):
+    """Publish one complete algorithm sheet immediately, preserving other sheets."""
+    if algorithm in _RESERVED_SHEETS or not isinstance(summary, pd.DataFrame) or summary.empty:
+        raise ValueError(f'Invalid validation sheet {algorithm!r}')
+    required = {'Model', 'RMSE', 'QLIKE'}
+    if not required.issubset(summary.columns):
+        raise ValueError(f'{algorithm}: missing {required - set(summary.columns)}')
     path = _report_path(symbol, directory, suffix)
-    rows = []
-    mode = 'a' if path.exists() else 'w'
-    with pd.ExcelWriter(path, engine='openpyxl', mode=mode,
-                        **({'if_sheet_exists': 'replace'} if mode == 'a' else {})) as writer:
-        for name, summary in validation_results.items():
-            if name in _RESERVED_SHEETS:
-                raise ValueError(f'{name!r} is a reserved report sheet name')
-            if not isinstance(summary, pd.DataFrame) or summary.empty:
-                raise ValueError(f'{name}: empty/invalid validation summary')
-            needed = {'Model', 'RMSE', 'QLIKE'}
-            if not needed.issubset(summary.columns):
-                raise ValueError(f'{name}: missing columns {sorted(needed - set(summary.columns))}')
-            # Preserve all rows (including Naive) in each algorithm sheet.
-            visible = summary.drop(columns=list(_META_COLUMNS), errors='ignore')
-            _round_for_display(visible).to_excel(writer, sheet_name=name, index=False)
-            # For regular reports select RMSE; ensembles can select RMSE and QLIKE.
-            # Exclude persistence Naive from the algorithm overview.
-            eligible = summary.loc[summary['Model'].astype(str).ne('Naive')].copy()
-            if eligible.empty:
-                raise ValueError(f'{name}: no non-Naive model rows')
-            eligible['RMSE'] = pd.to_numeric(eligible['RMSE'], errors='coerce')
-            eligible = eligible.loc[np.isfinite(eligible['RMSE'])]
-            if eligible.empty:
-                raise ValueError(f'{name}: no finite RMSE values')
-            selected = {eligible['RMSE'].idxmin(): 'RMSE'}
-            if selection == 'both':
-                eligible['QLIKE'] = pd.to_numeric(eligible['QLIKE'], errors='coerce')
-                finite_qlike = eligible.loc[np.isfinite(eligible['QLIKE'])]
-                if finite_qlike.empty:
-                    raise ValueError(f'{name}: no finite QLIKE values')
-                qlike_idx = finite_qlike['QLIKE'].idxmin()
-                selected[qlike_idx] = (selected.get(qlike_idx, '') + ', QLIKE').strip(', ')
-            best = eligible.loc[list(selected)].copy().assign(estimator=name)
-            if selection == 'both':
-                best['Selected by'] = [selected[idx] for idx in selected]
-            rows.append(best)
-        overview = pd.concat(rows, ignore_index=True).sort_values('RMSE').reset_index(drop=True)
-        _round_for_display(overview).to_excel(writer, sheet_name='Validation', index=False)
-        _sort_and_format(writer, 'Validation')
+    # Store full-precision metrics. Sheet formatting governs how Excel displays them.
+    def update(writer):
+        summary.to_excel(
+            writer, sheet_name=algorithm, index=False)
+    _atomic_edit_workbook(path, update)
     return path
 
 
-def export_test_report(symbol, test_results, directory, suffix='results'):
-    """Export Test sorted by QLIKE and predictions for its top two estimators.
+def _write_stage(writer, predictions_csv, algorithms, stage, context, audit, parameters, standalone=False):
+    tables = stage_tables(predictions_csv, algorithms, stage, context)
+    if audit:
+        tables['RV_Correction'] = pd.DataFrame(audit)
+    metrics = tables[METRICS].copy()
+    months = tables['Errors_by_Month'].groupby(['Estimator','Features'])
+    overview = metrics.merge(months.agg(Months=('Month','size'),Start=('Start','min'),End=('End','max')),
+                             on=['Estimator','Features'],validate='one_to_one')
+    overview['Hyperparameters'] = [json.dumps((parameters or {}).get(r.Estimator,{}).get(r.Features,{}),
+                                               sort_keys=True) for r in overview.itertuples()]
+    import config
+    baseline_id = 'har_rv_dvol_baseline'
+    prefix = Path(predictions_csv).stem.split('_'+stage.lower(), 1)[0]
+    baseline_path = (config.ROOT / 'experiments' / baseline_id / 'reports'
+                     / f'{prefix}_results_{baseline_id}.xlsx')
+    write_quality(writer, tables, stage, overview=overview,
+                  standalone=standalone, baseline_path=baseline_path if config.EXPERIMENT_ID != baseline_id else None)
+    for name in list(writer.sheets):
+        if name in ('Validation by day','Test by day') or (
+                name not in _RESERVED_SHEETS and
+                {'Model','QLIKE','RMSE'}.issubset(cell.value for cell in writer.sheets[name][1])):
+            del writer.book[name]
 
-    Predictions contains timestamps, current/target RV and, for each selected
-    estimator, its hourly forecast, signed error and hourly QLIKE.
-    Monthly summary rows and collapsible hourly groups are preserved.
-    Validation and all individual algorithm sheets remain unchanged.
-    """
-    if not test_results:
-        raise ValueError('test_results must not be empty')
+
+def finalize_validation_overview(symbol, algorithms, directory, suffix='results', *,
+                                 predictions_csv, context=None, audit=None, parameters=None):
     path = _report_path(symbol, directory, suffix)
-    if not path.exists():
-        raise FileNotFoundError(f'Validation workbook not found: {path}')
-    test_rows = []
-    for name, (summary, _) in test_results.items():
-        test_rows.append(summary.assign(estimator=name))
+    _atomic_edit_workbook(path, lambda writer: _write_stage(
+        writer,predictions_csv,algorithms,'Validation',context,audit,parameters, standalone='_validation' in suffix))
+    return path
 
-    test_df = pd.concat(test_rows, ignore_index=True)
-    test_df['QLIKE'] = pd.to_numeric(test_df['QLIKE'], errors='coerce')
-    if not np.isfinite(test_df['QLIKE']).all():
-        raise ValueError(f'{symbol}: Test contains missing or non-finite QLIKE values')
-    test_df = test_df.sort_values('QLIKE', kind='stable').reset_index(drop=True)
 
-    # Exactly the two top-ranked estimators (or one when only one is available).
-    # Rankings use unrounded QLIKE values, never the rounded Excel display.
-    selected_names = list(dict.fromkeys(test_df['estimator'].head(2)))
-    selected_results = {name: test_results[name] for name in selected_names}
-    full_predictions = prepare_predictions_table(selected_results)
-    columns = ['forecast_time', 'target_time', 'current_rv', 'target_rv']
-    for name in selected_names:
+def export_test_report(symbol, test_results, directory, suffix='results', selected_names=None, *,
+                       predictions_csv=None, context=None, audit=None, parameters=None):
+    path = _report_path(symbol, directory, suffix)
+    from config import RV_CORRECTION
+    full = prepare_predictions_table(test_results)
+    columns = ['forecast_time','target_time','current_rv','target_rv']
+    for name, (_, measured) in test_results.items():
         columns.extend([name, f'{name}_error', f'{name}_qlike'])
-    predictions = full_predictions.loc[:, columns]
-    predictions, groups, summary_rows = prepare_monthly_predictions_table(predictions)
-
-    with pd.ExcelWriter(path, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
+        for col in ('rv_floor','unbounded_prediction','raw_prediction','corrected_unbounded'):
+            if RV_CORRECTION['enabled'] and col in measured:
+                full[f'{name}_{col}'] = measured.sort_index()[col].to_numpy()
+                columns.append(f'{name}_{col}')
+    predictions, groups, summary_rows = prepare_monthly_predictions_table(full[columns])
+    def update(writer):
         predictions.to_excel(writer, sheet_name='Predictions', index=False)
         format_monthly_predictions_sheet(writer.sheets['Predictions'], groups, summary_rows)
-        _round_for_display(test_df).to_excel(writer, sheet_name='Test', index=False)
-        _sort_and_format(writer, 'Test')
+        if predictions_csv is not None:
+            _write_stage(writer,predictions_csv,selected_names or test_results,'Test',context,audit,parameters)
+        else:
+            pd.concat([summary.assign(estimator=name) for name,(summary,_) in test_results.items()]
+                      ).to_excel(writer,sheet_name='Test',index=False)
+    _atomic_edit_workbook(path, update, first_sheet='Test')
     return path

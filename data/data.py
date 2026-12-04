@@ -11,19 +11,18 @@ from utils.utils import read_csv
 class Data:
     def __init__(self, sym: str, intervals: list[str]):
         self.sym = sym
-        self.intervals = intervals + ['60']
+        self.intervals = intervals
         self._df_cache: dict[str, dict[str, pd.DataFrame]] = {sym: {}}
-        self.dir = config.ROOT / 'market_data' / sym
+        self.dir = config.MARKET_DATA_ROOT / sym
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def get_df(self, symbol: str, interval: str) -> pd.DataFrame:
         return self._df_cache[symbol][interval]
 
     def load_data(self, symbol: str) -> None:
-        dvol_updated = True
         if config.UPDATE_DATA:
             self.update_klines(symbol, self.dir)
-            dvol_updated = self.download_dvolv(symbol, self.dir)
+            self.download_dvolv(symbol, self.dir)
             self.restore_klines(symbol, self.dir)
 
         for interval in self.intervals:
@@ -33,26 +32,6 @@ class Data:
         if not path.exists():
             raise FileNotFoundError(f'{symbol}: no cached DVOL data to use for forecasting: {path}')
         dvol = read_csv(path)
-        if getattr(config, 'LIVE', False) and not dvol_updated:
-            # Live-only fallback. Do not write synthetic values to historical data.
-            # Carry the last known DVOL to the latest available hourly candle.
-            dvol = dvol.sort_index()
-            dvol = dvol.loc[dvol.index <= self._df_cache[symbol]['60'].index.max()]
-            if dvol.empty or dvol['close'].dropna().empty:
-                raise ValueError(f'{symbol}: no known DVOL value available for Live fallback')
-            last_known = dvol['close'].last_valid_index()
-            latest_hour = self._df_cache[symbol]['60'].index.max()
-            missing_hours = pd.date_range(
-                start=last_known + pd.Timedelta(hours=1),
-                end=latest_hour,
-                freq='h',
-            )
-            if len(missing_hours):
-                # All DVOL OHLC fields take the last observed values; no new
-                # observations are fabricated in the on-disk source file.
-                dvol = dvol.reindex(dvol.index.union(missing_hours)).ffill()
-                print(f'{symbol}: DVOL API unavailable; using last known DVOL '
-                      f'({last_known}) through {latest_hour} for Live only')
         self._df_cache[symbol]['dvol'] = dvol
 
 
@@ -120,7 +99,7 @@ class Data:
     def download_dvolv(self, sym: str, dir: Path) -> bool:
         file_path = dir / f"dvol_{sym.lower()}.csv.gz"
         url = "https://www.deribit.com/api/v2/public/get_volatility_index_data"
-        current_start = datetime(2020, 1, 1)
+        current_start = datetime(2021, 1, 1)
         end_dt = datetime.now()
         step = timedelta(hours=1000)
 

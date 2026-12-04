@@ -1,5 +1,6 @@
-"""Shared historical prediction table and Excel formatting for live and test reports."""
+"""Shared historical prediction table and Excel formatting for test reports."""
 
+from copy import copy
 import os
 import shutil
 import tempfile
@@ -16,12 +17,19 @@ BEST_FILL = PatternFill(fill_type='solid', fgColor='C6EFCE')
 
 
 def prediction_columns(model_names):
-    """Keep the exact same column order in historical and live workbooks."""
+    """Use a stable column order for forecast workbooks."""
     names = ['naive'] + [name for model in model_names for name in (f'har_{model}', model)]
     columns = ['forecast_time', 'target_time', 'current_rv', 'target_rv']
     for name in names:
         columns.extend([name, f'{name}_error', f'{name}_qlike'])
     return columns
+
+
+def qlike_losses(actual, predicted):
+    with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+        ratio = 2*(np.log(actual)-np.log(predicted))
+        valid = np.isfinite(actual) & np.isfinite(predicted) & (actual>0) & (predicted>0)
+        return np.where(valid,np.expm1(ratio)-ratio,np.nan)
 
 
 def add_prediction_errors(df, model_names):
@@ -31,14 +39,13 @@ def add_prediction_errors(df, model_names):
     names = ['naive'] + [name for model in model_names for name in (f'har_{model}', model)]
     for name in names:
         predicted = pd.to_numeric(df[name], errors='coerce')
-        ratio = np.maximum(actual ** 2, 1e-12) / np.maximum(predicted ** 2, 1e-12)
         df[f'{name}_error'] = predicted - actual
-        df[f'{name}_qlike'] = ratio - np.log(ratio) - 1
+        df[f'{name}_qlike'] = qlike_losses(actual,predicted)
     return df.reindex(columns=prediction_columns(model_names))
 
 
 def prepare_predictions_table(predictions):
-    """Combine heldout_test() outputs into a live-shaped hourly prediction table.
+    """Combine heldout_test() outputs into an hourly prediction table.
 
     predictions: {model_name: (summary, measured)} or {model_name: measured}.
     Each measured frame has columns actual, predicted, har, naive and a
@@ -84,7 +91,7 @@ def prepare_predictions_table(predictions):
 
 
 def format_predictions_sheet(ws):
-    """Format an openpyxl worksheet matching BTC_live.xlsx.
+    """Format an openpyxl worksheet of hourly forecasts.
 
     Expects headers in row 1. Minimum absolute error per completed hour is
     highlighted in both the prediction and the error cell; ties are highlighted.
@@ -189,7 +196,7 @@ def prepare_monthly_predictions_table(predictions):
 
 
 def format_monthly_predictions_sheet(ws, groups, summary_rows):
-    """Use live styling plus Excel +/- collapsible hourly rows per month."""
+    """Apply prediction styling and Excel +/- collapsible hourly rows per month."""
     format_predictions_sheet(ws)
     ws.sheet_properties.outlinePr.summaryBelow = False
     ws.sheet_properties.outlinePr.showSummaryRight = True
@@ -211,14 +218,15 @@ def format_monthly_predictions_sheet(ws, groups, summary_rows):
     ws.sheet_view.showOutlineSymbols = True
 
 
-def format_report_sheet(ws):
+def format_report_sheet(ws, *, highlight=True):
     """Format a validation or summary report sheet (excluding Predictions)."""
     if ws.max_row < 1:
         return
     ws.sheet_view.showGridLines = False
     ws.auto_filter.ref = ws.dimensions
     ws.freeze_panes = 'A2'
-    highlight_best_metrics(ws)
+    if highlight:
+        highlight_best_metrics(ws)
 
     for column in ws.columns:
         max_length = max(len(str(cell.value or '')) for cell in column)
@@ -227,13 +235,26 @@ def format_report_sheet(ws):
             cell.alignment = Alignment(horizontal='center', vertical='center')
 
 
-def format_tuning_sheet(ws):
-    """Enable column filtering and keep headers visible in tuning workbooks."""
+def format_tuning_sheet(ws, *, winner_index=None):
+    """Format tuning metrics and highlight the final winner."""
     if ws.max_row < 1:
         return
     ws.sheet_view.showGridLines = False
     ws.auto_filter.ref = ws.dimensions
     ws.freeze_panes = 'A2'
+    for cell in ws[1]:
+        if cell.value in ('RunKey', 'FeatureSchema'):
+            ws.column_dimensions[cell.column_letter].hidden = True
+        elif cell.value and (cell.value.endswith(('(pp)', '(%)')) or cell.value == 'QLIKE'):
+            for row in ws.iter_rows(min_row=2, min_col=cell.column, max_col=cell.column):
+                row[0].number_format = '0.0000'
+
+    if winner_index is not None:
+        for cell in ws[winner_index + 2]:
+            font = copy(cell.font)
+            font.bold = True
+            cell.font = font
+
 
 
 # Tuning workbook I/O lives here; callers provide an inter-process lock around
@@ -249,7 +270,19 @@ def read_tuning_sheet(path, sheet_name):
         return pd.read_excel(book, sheet_name=sheet_name).to_dict('records')
 
 
-def _atomic_update_tuning_sheet(path, sheet_name, rows):
+def _tuning_columns(rows, sheet_name):
+    from config import TUNING_GRIDS
+    from utils.forecast_metrics import MAIN_METRICS, EXTRA_METRICS, TARGET
+
+    frame = pd.DataFrame(rows)
+    identifiers = ['Estimator', 'Algorithm', 'Features', 'Stage', TARGET, *TUNING_GRIDS.get(sheet_name, {}),
+                   'N', 'Mean actual RV (pp)', 'Selected', 'Eligible', 'Pareto Optimal', 'Selection Reason']
+    diagnostics = [col for col in frame if col.endswith(' Rank') or ' Gap (' in col]
+    columns = [*identifiers, *MAIN_METRICS, *EXTRA_METRICS, *diagnostics, 'RunKey', 'FeatureSchema']
+    return frame.loc[:, [col for col in columns if col in frame]]
+
+
+def _atomic_update_tuning_sheet(path, sheet_name, rows, *, winner_index=None):
     """Replace a single worksheet and atomically swap the complete XLSX file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -259,19 +292,19 @@ def _atomic_update_tuning_sheet(path, sheet_name, rows):
         if path.exists():
             shutil.copy2(path, tmp_name)
             with pd.ExcelWriter(tmp_name, engine='openpyxl', mode='a', if_sheet_exists='replace') as writer:
-                pd.DataFrame(rows).to_excel(writer, index=False, sheet_name=sheet_name)
-                format_tuning_sheet(writer.sheets[sheet_name])
+                _tuning_columns(rows, sheet_name).to_excel(writer, index=False, sheet_name=sheet_name)
+                format_tuning_sheet(writer.sheets[sheet_name], winner_index=winner_index)
         else:
             with pd.ExcelWriter(tmp_name, engine='openpyxl') as writer:
-                pd.DataFrame(rows).to_excel(writer, index=False, sheet_name=sheet_name)
-                format_tuning_sheet(writer.sheets[sheet_name])
+                _tuning_columns(rows, sheet_name).to_excel(writer, index=False, sheet_name=sheet_name)
+                format_tuning_sheet(writer.sheets[sheet_name], winner_index=winner_index)
         os.replace(tmp_name, path)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
 
 
-def append_tuning_rows(path, sheet_name, new_rows):
+def append_tuning_rows(path, sheet_name, new_rows, *, replace=False):
     """Append one finished parameter combination without touching other sheets.
 
     The caller MUST hold the per-symbol process lock for this entire call.
@@ -279,6 +312,9 @@ def append_tuning_rows(path, sheet_name, new_rows):
     if not new_rows:
         return
     current = read_tuning_sheet(path, sheet_name)
+    if replace:
+        keys = {r['RunKey'] for r in new_rows}
+        current = [r for r in current if r.get('RunKey') not in keys]
     existing = {(str(r.get('RunKey')), str(r.get('Features'))) for r in current}
     additions = [r for r in new_rows
                  if (str(r.get('RunKey')), str(r.get('Features'))) not in existing]

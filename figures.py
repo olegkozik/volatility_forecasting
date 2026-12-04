@@ -9,13 +9,12 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import numpy as np
 import pandas as pd
-from openpyxl import load_workbook
-from config import ROOT, SYMBOLS
+from config import MARKET_DATA_ROOT, EXPERIMENT_ROOT, REPORT_SUFFIX, SYMBOLS
 from utils import utils
 from config import TEST_END
 
 
-FIG = ROOT / 'reports' / 'figures'
+FIG = EXPERIMENT_ROOT / 'reports' / 'figures'
 
 OI = {"blue": "#0072B2", "orange": "#E69F00", "green": "#009E73", "verm": "#D55E00",
       "sky": "#56B4E9", "purple": "#CC79A7", "yellow": "#F0E442", "grey": "#7F7F7F", "black": "#000000"}
@@ -58,7 +57,7 @@ def fig1_price_rv_dvol():
     fig, ax = plt.subplots(2, len(SYMBOLS), figsize=(11, 5.6), sharex='col', squeeze=False)
 
     for j, s in enumerate(SYMBOLS):
-        price = utils.read_csv(ROOT / 'market_data' / s / f'{s}_60.csv.gz')
+        price = utils.read_csv(MARKET_DATA_ROOT / s / f'{s}_60.csv.gz')
         price.index = pd.to_datetime(price.index) + pd.Timedelta(hours=1)
 
         rv = features[s]['rv_1']
@@ -127,7 +126,7 @@ def fig3_validation_vs_baseline():
     algorithm_order = []
 
     for sym in SYMBOLS:
-        path = ROOT / 'reports' / f'{sym}_results.xlsx'
+        path = EXPERIMENT_ROOT / 'reports' / f'{sym}{REPORT_SUFFIX}.xlsx'
         if not path.exists():
             print(f'  skipping {sym}: no report at {path}')
             continue
@@ -185,8 +184,8 @@ def fig4_tuning_vs_baseline():
     algorithm_order = []
 
     for sym in SYMBOLS:
-        report_path = ROOT / 'reports' / f'{sym}_results.xlsx'
-        tuning_path = ROOT / 'reports' / 'tuning' / f'{sym}_tuning.xlsx'
+        report_path = EXPERIMENT_ROOT / 'reports' / f'{sym}{REPORT_SUFFIX}.xlsx'
+        tuning_path = EXPERIMENT_ROOT / 'reports' / 'tuning' / f'{sym}_tuning.xlsx'
 
         if not report_path.exists():
             print(f'  skipping {sym}: no report file {report_path}')
@@ -328,7 +327,12 @@ def _find_col(df, candidates):
 
 def _reference_baseline(path):
     with pd.ExcelFile(path) as book:
-        linear = pd.read_excel(book, sheet_name='OLS')
+        if 'Error metrics' in book.sheet_names:
+            metrics = pd.read_excel(book, sheet_name='Error metrics')
+            linear = metrics.loc[(metrics.Stage=='Validation') & (metrics.Estimator=='OLS')].copy()
+            linear['RMSE'] = linear['RMSE (pp)']/100
+        else:
+            linear = pd.read_excel(book, sheet_name='OLS')
 
     linear = _clean_columns(linear)
 
@@ -365,11 +369,14 @@ def _read_report_best_rows(path):
     book = pd.ExcelFile(path)
     out = {}
 
-    for sheet in book.sheet_names:
-        if sheet in ('Validation', 'Test', 'Predictions'):
-            continue
-
-        df = pd.read_excel(book, sheet_name=sheet)
+    if 'Error metrics' in book.sheet_names:
+        metrics = pd.read_excel(book, sheet_name='Error metrics').query("Stage == 'Validation'").copy()
+        metrics['RMSE'] = metrics['RMSE (pp)']/100
+        groups = metrics.rename(columns={'Features':'Model'}).groupby('Estimator')
+    else:
+        groups = ((sheet,pd.read_excel(book,sheet_name=sheet)) for sheet in book.sheet_names
+                  if sheet not in ('Validation','Test','Predictions'))
+    for sheet, df in groups:
         df = _clean_columns(df)
 
         model_col = _find_col(df, ['Model'])
@@ -402,92 +409,20 @@ def _read_report_best_rows(path):
     return out
 
 
-def _bold_rows_from_sheet(xlsx_path, sheet_name):
-    """
-    Читает лист через openpyxl и возвращает индексы pandas-строк,
-    которые выделены жирным хотя бы в одной ячейке строки.
-    """
-    wb = load_workbook(xlsx_path, data_only=True)
-    if sheet_name not in wb.sheetnames:
-        return []
-
-    ws = wb[sheet_name]
-    bold_rows = []
-
-    # первая строка считаем заголовком, pandas-индекс = excel_row - 2
-    for excel_row in range(2, ws.max_row + 1):
-        row_is_bold = False
-        for cell in ws[excel_row]:
-            if cell.font is not None and cell.font.bold:
-                row_is_bold = True
-                break
-        if row_is_bold:
-            bold_rows.append(excel_row - 2)
-
-    return bold_rows
-
-
 def _read_tuning_selected_rows(path):
-    """
-    Возвращает:
-    {
-        algorithm: {
-            'model': ...,
-            'features': ...,
-            'RMSE': ...,
-            'QLIKE': ...,
-        }
-    }
-
-    Логика выбора строки:
-    1) если есть жирная строка -> берём первую жирную
-    2) иначе -> строка с минимальным QLIKE
-    """
-    if not path.exists():
+    """Plot the validation decision persisted by the selection pipeline."""
+    import json
+    best = path.with_name(path.stem.removesuffix('_tuning')+'_best.json')
+    state = best.with_name(f'.{best.stem}.state.json')
+    if state.is_file():
+        best = state
+    if not best.is_file():
         return {}
-
-    book = pd.ExcelFile(path)
-    out = {}
-
-    for sheet in book.sheet_names:
-        df = pd.read_excel(book, sheet_name=sheet)
-        df = _clean_columns(df)
-
-        features_col = _find_col(df, ['Features', 'Model'])
-        rmse_col = _find_col(df, ['RMSE'])
-        qlike_col = _find_col(df, ['QLIKE', 'Q-LIKE'])
-
-        if features_col is None or rmse_col is None or qlike_col is None:
-            continue
-
-        df[rmse_col] = pd.to_numeric(df[rmse_col], errors='coerce')
-        df[qlike_col] = pd.to_numeric(df[qlike_col], errors='coerce')
-        df = df.loc[np.isfinite(df[rmse_col]) & np.isfinite(df[qlike_col])]
-        if df.empty:
-            continue
-
-        bold_rows = [idx for idx in _bold_rows_from_sheet(path, sheet) if idx in df.index]
-        if len(bold_rows) > 1:
-            raise ValueError(f'{path} [{sheet}]: multiple bold data rows; select exactly one')
-
-        selected = None
-        for idx in bold_rows:
-            if idx in df.index:
-                selected = df.loc[idx]
-                break
-
-        if selected is None:
-            selected = df.loc[df[qlike_col].idxmin()]
-
-        out[sheet] = {
-            'model': str(selected[features_col]),
-            'features': str(selected[features_col]),
-            'RMSE': float(selected[rmse_col]),
-            'QLIKE': float(selected[qlike_col]),
-        }
-
-    return out
-
+    with best.open(encoding='utf-8') as handle:
+        choices = json.load(handle)['models']
+    return {name:{'model':r['features'],'features':r['features'],
+                  'RMSE':r['RMSE (pp)']/100,'QLIKE':r['QLIKE']}
+            for name,r in choices.items() if 'RMSE (pp)' in r}
 
 
 def show_predictions(candles, sym: str, measured: pd.DataFrame, model_name: str, tf_chart: str = '60'):
@@ -545,7 +480,7 @@ def show_predictions(candles, sym: str, measured: pd.DataFrame, model_name: str,
     fig.update_yaxes(title_text='Price (USD)', secondary_y=False)
     fig.update_yaxes(title_text='Annualized Volatility (%)', secondary_y=True)
 
-    output_dir = ROOT / 'reports'
+    output_dir = EXPERIMENT_ROOT / 'reports'
 
     filename = output_dir / f'{sym}_{model_name}'
     fig.write_html(f'{filename}.html', include_plotlyjs=True)
@@ -680,7 +615,7 @@ def fig5(test_results):
 
         # Hourly OHLC, same source and timestamp convention as Figure 1
         price = utils.read_csv(
-            ROOT / 'market_data' / sym / f'{sym}_60.csv.gz'
+            MARKET_DATA_ROOT / sym / f'{sym}_60.csv.gz'
         ).copy()
 
         price.index = pd.to_datetime(price.index) + pd.Timedelta(hours=1)
