@@ -6,8 +6,7 @@ An independent ML study forecasting **BTC and ETH annualized realized volatility
 
 ### Option A — Explore the results without installing anything
 
-Research Note 1.1 presents the methodology, comparison tables and charts.
-<!-- Add the published Research Note 1.1 link here. -->
+[Research Note 1.1](https://volforecast.com/experiments/03-volatility-forecasting-v1.1/) presents the methodology, comparison tables and charts.
 
 The comparison with [v1.0](https://volforecast.com/experiments/01-volatility-forecasting/) includes a held-out test on **7,272 common hourly forecast origins**. To verify the exact figures, compare the archived predictions for both runs on the same UTC forecast timestamps. A fresh run evaluates the full configured test period.
 
